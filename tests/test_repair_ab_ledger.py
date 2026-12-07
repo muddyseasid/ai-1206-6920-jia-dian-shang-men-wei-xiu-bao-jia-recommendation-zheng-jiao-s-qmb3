@@ -71,6 +71,49 @@ class TestRepairAbLedger(unittest.TestCase):
         self.assertFalse(verify.vouchers_valid)
         self.assertIn("brk-001", verify.broken_ids)
 
+    def test_breaker_voucher_persists_disposition_basis_in_hash_chain(self) -> None:
+        basis = {
+            "decision": "ISOLATE_RATE_BREACH",
+            "reason_code": "REWORK_RATE_7D_BREACH",
+            "treatment_sample_count": 200,
+            "treatment_rework_rate": 0.14,
+            "treatment_rework_wilson_low": 0.0981,
+            "rework_threshold": 0.08,
+            "active_config_hash": "cfg_v3",
+            "wilson_breach_metrics": ["rework_rate_7d"],
+            "srm_evidence": None,
+        }
+        voucher = self.ledger.record_breaker_voucher(
+            voucher_id="brk-basis-001",
+            experiment_id="exp_evidenced",
+            from_state="WARNING",
+            to_state="TRIPPED",
+            trigger_metric="rework_rate_7d",
+            observed_value=0.14,
+            threshold=0.08,
+            config_hash="cfg_v3",
+            disposition_basis=basis,
+        )
+        self.assertEqual(voucher.disposition_basis, basis)
+        self.assertTrue(self.ledger.verify_chains().all_valid)
+
+        reloaded = [
+            v for v in self.ledger.list_breaker_vouchers(limit=100)
+            if v.voucher_id == "brk-basis-001"
+        ][0]
+        self.assertEqual(reloaded.disposition_basis, basis)
+
+        # Tampering with the persisted evidence JSON breaks hash-chain verification.
+        with self.store.begin_immediate() as conn:
+            conn.execute(
+                "UPDATE breaker_vouchers SET disposition_basis_json = ? "
+                "WHERE voucher_id = 'brk-basis-001'",
+                ('{"decision": "TAMPERED"}',),
+            )
+        verify = self.ledger.verify_chains()
+        self.assertFalse(verify.vouchers_valid)
+        self.assertIn("brk-basis-001", verify.broken_ids)
+
     def test_decision_tamper_detected_by_verify_chains(self) -> None:
         self.ledger.record_decision(
             decision_id="dec-101",

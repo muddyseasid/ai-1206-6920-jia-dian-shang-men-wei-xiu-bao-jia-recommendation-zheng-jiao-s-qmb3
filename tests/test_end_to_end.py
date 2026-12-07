@@ -165,6 +165,144 @@ class TestEndToEndRepairQuoteAB(unittest.TestCase):
         self.assertEqual(res["quote_strategy"], "STANDARD_LABOR_PLUS_PARTS")
         self.assertEqual(res["arbitration"]["primary_domain_type"], "GLOBAL_EMERGENCY_STOP")
 
+    def test_stale_legacy_revision_sample_never_rolls_back_live_experiment(self) -> None:
+        rev_before = self.engine.registry.get_active_revision()
+        assert rev_before is not None
+        states_before = len(self.engine.store.list_breaker_states())
+        vouchers_before = len(self.engine.ledger.list_breaker_vouchers(limit=10000))
+
+        rejected = self.engine.evaluate_guardrail_and_maybe_rollback(
+            {
+                "experiment_id": "exp_tiered_flat_quote_v2",
+                "variant_id": "treatment_tiered_flat",
+                "window_days": 7,
+                "sample_count": 200,
+                "rework_count_7d": 60,
+                "complaint_count_7d": 20,
+                "sample_config_hash": "cfg_superseded_old_revision",
+                "observed_at_utc": "2026-11-19T08:00:00Z",
+            }
+        )
+        evaluation = rejected["evaluation"]
+        self.assertTrue(rejected["rejected"])
+        self.assertFalse(evaluation["accepted"])
+        self.assertEqual(evaluation["reason_code"], "STALE_REVISION_SAMPLE_REJECTED")
+        self.assertFalse(evaluation["tripped"])
+        self.assertIsNone(rejected["rollback_receipt"])
+        self.assertIsNone(rejected["breaker_voucher"])
+        self.assertTrue(evaluation["disposition_basis"]["stale_sample"])
+
+        # No state row written, no revision advanced, no voucher chained.
+        self.assertEqual(len(self.engine.store.list_breaker_states()), states_before)
+        self.assertEqual(
+            self.engine.registry.get_active_revision().version, rev_before.version
+        )
+        self.assertEqual(
+            len(self.engine.ledger.list_breaker_vouchers(limit=10000)), vouchers_before
+        )
+
+    def test_control_comovement_mean_breach_observes_without_rollback(self) -> None:
+        rev_before = self.engine.registry.get_active_revision().version
+        res = self.engine.evaluate_guardrail_and_maybe_rollback(
+            {
+                "experiment_id": "exp_tiered_flat_quote_v2",
+                "variant_id": "treatment_tiered_flat",
+                "window_days": 7,
+                "sample_count": 40,
+                "rework_count_7d": 4,  # 10% mean over 8% threshold, weak evidence
+                "complaint_count_7d": 0,
+                "control": {
+                    "variant_id": "control_standard_quote",
+                    "sample_count": 400,
+                    "rework_count_7d": 40,  # identical 10% systemic rise
+                    "complaint_count_7d": 0,
+                },
+                "observed_at_utc": "2026-11-19T08:00:00Z",
+            }
+        )
+        evaluation = res["evaluation"]
+        self.assertFalse(evaluation["tripped"])
+        self.assertEqual(evaluation["current_state"], "WARNING")
+        self.assertEqual(evaluation["reason_code"], "CONTROL_COMOVEMENT_WARNING_HOLD")
+        self.assertIsNone(res["rollback_receipt"])
+        self.assertIsNone(res["breaker_voucher"])
+        # Warning state is persisted but no revision is advanced.
+        self.assertEqual(self.engine.registry.get_active_revision().version, rev_before)
+        row = next(
+            r
+            for r in self.engine.store.list_breaker_states()
+            if r["experiment_id"] == "exp_tiered_flat_quote_v2"
+        )
+        self.assertEqual(row["state"], "WARNING")
+
+    def test_srm_skew_isolation_bypasses_routing_and_records_evidence_voucher(self) -> None:
+        # A request that would normally land on the experiment rule pre-isolation.
+        req = {
+            "ticket_id": "WO-SRM-BYPASS-1",
+            "appliance_type": "AIR_CONDITIONER",
+            "fault_category": "COMPRESSOR_FAILURE",
+            "city_code": "SH-021",
+            "city_tier": "T1",
+            "warranty_status": "OUT_OF_WARRANTY",
+            "estimated_parts_cents": 42000,
+            "base_quote_cents": 65000,
+            "request_ts_utc": "2026-11-18T10:00:00+08:00",
+            "feature_logits": [3.5, 1.2, 0.1, -1.0],
+        }
+        before = self.engine.decide_quote(req)
+        pre_rollback_hash = self.engine.breaker.active_config_hash
+        target_exp = "exp_tiered_flat_quote_v2"
+
+        trip = self.engine.evaluate_guardrail_and_maybe_rollback(
+            {
+                "experiment_id": target_exp,
+                "variant_id": "treatment_tiered_flat",
+                "window_days": 7,
+                "sample_count": 1000,
+                "rework_count_7d": 10,
+                "complaint_count_7d": 1,
+                "traffic_buckets": [
+                    {"variant_id": "control_standard_quote", "observed_count": 680, "expected_ratio": 0.5},
+                    {"variant_id": "treatment_tiered_flat", "observed_count": 320, "expected_ratio": 0.5},
+                ],
+                "observed_at_utc": "2026-11-19T08:00:00Z",
+            }
+        )
+        evaluation = trip["evaluation"]
+        self.assertTrue(evaluation["tripped"])
+        self.assertTrue(evaluation["bypass_routing"])
+        self.assertEqual(evaluation["reason_code"], "SRM_TRAFFIC_CONTAMINATION_TRIP")
+        self.assertIn(target_exp, self.engine.breaker.list_tripped_experiments())
+        self.assertIsNotNone(trip["rollback_receipt"])
+
+        voucher = trip["breaker_voucher"]
+        self.assertIsNotNone(voucher)
+        basis = voucher["disposition_basis"]
+        self.assertEqual(basis["reason_code"], "SRM_TRAFFIC_CONTAMINATION_TRIP")
+        self.assertTrue(basis["srm_skewed"])
+        self.assertTrue(basis["srm_evidence"]["significant"])
+        # The voucher captures the config_hash that was live when the evidence was judged.
+        self.assertEqual(basis["active_config_hash"], pre_rollback_hash)
+        self.assertEqual(voucher["config_hash"], trip["rollback_receipt"]["config_hash"])
+
+        # Subsequent tickets bypass the isolated experiment (its rules are disabled).
+        after = self.engine.decide_quote(req)
+        self.assertNotEqual(
+            after["arbitration"]["primary_experiment_id"], target_exp
+        )
+        active_rev = self.engine.registry.get_active_revision()
+        target_rules = [
+            r
+            for r in active_rev.layers.get("rules", [])
+            if r.get("experiment_id") == target_exp
+        ]
+        self.assertTrue(target_rules)
+        self.assertTrue(all(not r.get("enabled", True) for r in target_rules))
+        self.assertNotEqual(before["config_hash"], after["config_hash"])
+
+        # Voucher hash chain still verifies with the disposition basis embedded.
+        self.assertTrue(self.engine.ledger.verify_chains().all_valid)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -140,6 +140,7 @@ class RepairAbLedgerService:
         threshold: float,
         config_hash: str,
         created_at_utc: str | None = None,
+        disposition_basis: dict[str, Any] | None = None,
     ) -> BreakerVoucher:
         ts = created_at_utc or _utc_now_iso()
         with self.store.begin_immediate() as conn:
@@ -159,6 +160,7 @@ class RepairAbLedgerService:
                     "config_hash": config_hash,
                     "prev_hash": prev_hash,
                     "created_at_utc": ts,
+                    "disposition_basis": disposition_basis,
                 }
             )
             conn.execute(
@@ -166,8 +168,8 @@ class RepairAbLedgerService:
                 INSERT INTO breaker_vouchers (
                     voucher_id, experiment_id, from_state, to_state,
                     trigger_metric, observed_value, threshold, config_hash,
-                    prev_hash, voucher_hash, created_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    prev_hash, voucher_hash, created_at_utc, disposition_basis_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     voucher_id,
@@ -181,6 +183,9 @@ class RepairAbLedgerService:
                     prev_hash,
                     voucher_hash,
                     ts,
+                    json.dumps(disposition_basis, sort_keys=True, ensure_ascii=False)
+                    if disposition_basis is not None
+                    else None,
                 ),
             )
         self._summary_cache = None
@@ -196,6 +201,7 @@ class RepairAbLedgerService:
             prev_hash=prev_hash,
             voucher_hash=voucher_hash,
             created_at_utc=ts,
+            disposition_basis=disposition_basis,
         )
 
     def list_decisions(self, limit: int = 100) -> list[DecisionVoucher]:
@@ -232,22 +238,26 @@ class RepairAbLedgerService:
                 "SELECT * FROM breaker_vouchers ORDER BY seq_id ASC LIMIT ?",
                 (limit,),
             ).fetchall()
-            return [
-                BreakerVoucher(
-                    voucher_id=str(r["voucher_id"]),
-                    experiment_id=str(r["experiment_id"]),
-                    from_state=str(r["from_state"]),
-                    to_state=str(r["to_state"]),
-                    trigger_metric=str(r["trigger_metric"]),
-                    observed_value=float(r["observed_value"]),
-                    threshold=float(r["threshold"]),
-                    config_hash=str(r["config_hash"]),
-                    prev_hash=str(r["prev_hash"]),
-                    voucher_hash=str(r["voucher_hash"]),
-                    created_at_utc=str(r["created_at_utc"]),
+            vouchers: list[BreakerVoucher] = []
+            for r in rows:
+                basis_raw = r["disposition_basis_json"] if "disposition_basis_json" in r.keys() else None
+                vouchers.append(
+                    BreakerVoucher(
+                        voucher_id=str(r["voucher_id"]),
+                        experiment_id=str(r["experiment_id"]),
+                        from_state=str(r["from_state"]),
+                        to_state=str(r["to_state"]),
+                        trigger_metric=str(r["trigger_metric"]),
+                        observed_value=float(r["observed_value"]),
+                        threshold=float(r["threshold"]),
+                        config_hash=str(r["config_hash"]),
+                        prev_hash=str(r["prev_hash"]),
+                        voucher_hash=str(r["voucher_hash"]),
+                        created_at_utc=str(r["created_at_utc"]),
+                        disposition_basis=json.loads(basis_raw) if basis_raw else None,
+                    )
                 )
-                for r in rows
-            ]
+            return vouchers
         finally:
             conn.close()
 
@@ -310,6 +320,7 @@ class RepairAbLedgerService:
                     "config_hash": v.config_hash,
                     "prev_hash": v.prev_hash,
                     "created_at_utc": v.created_at_utc,
+                    "disposition_basis": v.disposition_basis,
                 }
             )
             if v.prev_hash != expected_v_prev or v.voucher_hash != recomputed_v:

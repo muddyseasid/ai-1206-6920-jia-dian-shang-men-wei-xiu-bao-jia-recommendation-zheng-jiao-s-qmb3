@@ -42,6 +42,8 @@ class BreakerVoucher:
     prev_hash: str
     voucher_hash: str
     created_at_utc: str
+    # Full evidence package (DispositionBasis.to_dict()) explaining the disposition.
+    disposition_basis: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

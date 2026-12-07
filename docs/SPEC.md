@@ -51,3 +51,25 @@ $$\text{bucket\_id} = \text{uint64\_be}(\text{SHA256}(\text{salt} \parallel \tex
 - `EMPTY_BUCKET` / `ZERO_CONVERSION_CONTROL` / `DEGENERATE_ZERO_VARIANCE_UPLIFT`
 - `OOD_REJECTED` / `POLLUTED_TRAFFIC_ISOLATED`
 - `STALE_REVISION_CONFLICT`
+- `STALE_REVISION_SAMPLE_REJECTED`：健康样本携带的 `sample_config_hash` 与当前激活 `config_hash` 不一致，判定为迟到的旧版样本，拒绝评估且不触发新版回切。
+- `WEAK_EVIDENCE_WARNING_HOLD`：实验组均值越过护栏但 Wilson 置信下界未越线，证据强度不足，仅进入 `WARNING` 观察。
+- `CONTROL_COMOVEMENT_WARNING_HOLD`：同期对照组返修/客诉同步上升且两比例 z 检验无法区分两组，判定为系统性冲击，实验组仅均值越线不得回切。
+
+## 4. 七日返修熔断的观察/隔离决策契约
+
+### 4.1 评估前置门禁（按顺序短路）
+1. **旧版样本门禁**：`sample_config_hash` 非空且不等于熔断器当前 `active_config_hash` 时，输出 `accepted=false`、`STALE_REVISION_SAMPLE_REJECTED`，不写 `breaker_states`、不推进版本、不生成凭证。
+2. **SRM 比例检验门禁**：对 `traffic_buckets` 执行 Pearson 卡方比例检验（$p < \text{srm\_alpha}$，默认 `0.001`），或样本显式 `srm_skewed=true`，直接熔断为 `TRIPPED`（原因 `SRM_TRAFFIC_CONTAMINATION_TRIP`），后续工单经 `list_tripped_experiments()` 绕开该实验；此时比率对比本身已不可信，不再作为隔离依据。
+3. **已隔离/样本量门禁**：已处于 `TRIPPED/COOLDOWN` 的实验保持隔离；`sample_count < min_samples_to_trip` 时维持原状态（`INSUFFICIENT_SAMPLES_HOLD`）。
+
+### 4.2 证据强度分层（观察 vs 隔离）
+- 弱证据（观察）：实验组率均值 $\hat p > T$ 但 Wilson 下界 $p_L \le T$，进入 `WARNING`（`WEAK_EVIDENCE_WARNING_HOLD`），实验继续承接流量。
+- 强证据（隔离）：Wilson 下界 $p_L > T$，或均值越线且两比例 z 检验证明实验组显著差于同期对照组时，熔断为 `TRIPPED` 并下发 `BASELINE_FALLBACK` 回切指令。
+- 对照组同步上升抑制：对照组率达到 $T \cdot \text{warning\_ratio}$ 预警线，且单侧两比例 z 检验（默认 $\alpha=0.01$）不显著时，该指标记入 `held_back_metrics`，即使 Wilson 下界越线也不得仅凭该指标回切。
+
+### 4.3 两比例 z 检验（合并方差）
+$$z = \frac{\hat p_t - \hat p_c}{\sqrt{\hat p(1-\hat p)\left(\frac{1}{n_t}+\frac{1}{n_c}\right)}},\quad \hat p = \frac{x_t+x_c}{n_t+n_c}$$
+单侧上尾 $p$ 值由 $z^2 \sim \chi^2(df=1)$ 复用卡方生存函数除以 2 得到；合并方差退化（全 0/全 1）时返回 `significant=false` 与 `degenerate_pooled_variance` 诊断。
+
+### 4.4 熔断凭证处置依据（DispositionBasis）
+每次评估（含拒绝）产出 `DispositionBasis`，熔断时随 `breaker_vouchers` 落盘并纳入 SHA-256 哈希链，字段包含：决策与原因码、实验组/对照组率与 Wilson 下界、阈值、双端 `config_hash`、`stale_sample`、SRM 检验证据、两比例检验证据、`mean_breach_metrics`、`wilson_breach_metrics`、`held_back_metrics` 与文字说明。凭证表新增 `disposition_basis_json` 列，旧库经启动时幂等 `ALTER TABLE` 迁移兼容。

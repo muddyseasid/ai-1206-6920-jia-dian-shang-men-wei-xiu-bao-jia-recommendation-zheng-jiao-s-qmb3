@@ -9,7 +9,7 @@
 - `repair_req_router`：工单故障大类、家电品类、城市等级、保内外状态归一化校验，以及基于 SHA-256 盐值的确定性正交分桶。
 - `quote_ortho_matrix`：实验层与安全护栏优先级仲裁（全局急停 > 互斥实验域 > 正交实验层 > 基线兜底）与半开 UTC 时间窗 `[start, end)` 重叠检查。
 - `srm_skew_monitor`：Pearson 卡方样本比例失衡（SRM）检测与单趟 Welford 在线返修率均值/方差监控。
-- `rework_breaker_gate`：7 日返修率与客诉率护栏状态机，超限自动熔断并生成回切基线指令。
+- `rework_breaker_gate`：7 日返修率与客诉率护栏状态机，按证据强度分层决策——均值越线仅预警观察，Wilson 置信下界越线才熔断隔离；同期对照组同步上升且两比例检验不可区分时抑制回切；SRM 卡方比例检验确认分流严重失衡即隔离并要求后续工单绕开；迟到的旧版样本（`sample_config_hash` 不匹配）拒绝评估；每次处置生成携带完整统计依据的 `DispositionBasis` 并入哈希链凭证。
 - `uplift_margin_eval`：平移 LogSumExp 转化概率与利润差评估，支持极端 Logits 防溢出与空桶安全统计。
 - `quote_exp_registry`：基于 SQLite WAL `BEGIN IMMEDIATE` 乐观锁的实验换版与回滚控制器，换版后计算新 `config_hash` 并广播失效下游缓存。
 - `repair_ab_ledger`：分流裁决单与熔断回切凭证 SHA-256 哈希链账本，支持同目录临时文件 + `os.replace` 原子快照导出。

@@ -67,9 +67,27 @@ CREATE TABLE IF NOT EXISTS breaker_vouchers (
     config_hash TEXT NOT NULL,
     prev_hash TEXT NOT NULL,
     voucher_hash TEXT NOT NULL,
-    created_at_utc TEXT NOT NULL
+    created_at_utc TEXT NOT NULL,
+    disposition_basis_json TEXT
 );
 """
+
+# Columns added after the initial release; applied lazily so databases created by
+# earlier revisions keep working without a destructive migration.
+_ADDITIVE_COLUMNS = (
+    "breaker_vouchers:disposition_basis_json:TEXT",
+)
+
+
+def _apply_additive_migrations(conn: sqlite3.Connection) -> None:
+    existing = {
+        row[1]
+        for row in conn.execute("PRAGMA table_info(breaker_vouchers)").fetchall()
+    }
+    for spec in _ADDITIVE_COLUMNS:
+        table, column, col_type = spec.split(":")
+        if column not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
 
 
 class SqliteABStore:
@@ -93,6 +111,7 @@ class SqliteABStore:
         conn = self.connect()
         try:
             conn.executescript(SCHEMA_SQL)
+            _apply_additive_migrations(conn)
         finally:
             conn.close()
 

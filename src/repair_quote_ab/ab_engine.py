@@ -215,7 +215,11 @@ class RepairQuoteABEngine:
         self,
         health_sample: ExperimentHealthSample | dict[str, Any],
     ) -> dict[str, Any]:
-        """Evaluate 7-day rework/complaint health and trigger automatic registry rollback on breach."""
+        """Evaluate 7-day rework/complaint health and trigger automatic registry rollback on breach.
+
+        Stale legacy-revision samples are rejected before any state write or rollback so
+        late old-version traffic can never isolate the currently live experiment.
+        """
         eval_res = self.breaker.evaluate(health_sample)
         rev = self.registry.get_active_revision()
         active_hash = rev.config_hash if rev is not None else "default"
@@ -224,6 +228,15 @@ class RepairQuoteABEngine:
             if isinstance(health_sample, ExperimentHealthSample)
             else str(health_sample.get("observed_at_utc", ""))
         ) or "2026-11-18T00:00:00Z"
+
+        if not eval_res.accepted:
+            # Stale sample: no breaker state mutation, no registry rollback, no voucher.
+            return {
+                "evaluation": eval_res.to_dict(),
+                "rollback_receipt": None,
+                "breaker_voucher": None,
+                "rejected": True,
+            }
 
         self.store.upsert_breaker_state(
             experiment_id=eval_res.experiment_id,
@@ -253,12 +266,18 @@ class RepairQuoteABEngine:
                 observed_value=directive.observed_value,
                 threshold=directive.threshold,
                 config_hash=rollback_receipt.config_hash,
+                disposition_basis=(
+                    eval_res.disposition_basis.to_dict()
+                    if eval_res.disposition_basis is not None
+                    else None
+                ),
             )
 
         return {
             "evaluation": eval_res.to_dict(),
             "rollback_receipt": rollback_receipt.to_dict() if rollback_receipt else None,
             "breaker_voucher": voucher.to_dict() if voucher else None,
+            "rejected": False,
         }
 
     def publish_policy_revision(
